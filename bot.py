@@ -1,4 +1,3 @@
-import asyncio
 import os
 from contextlib import asynccontextmanager
 
@@ -29,7 +28,6 @@ CHANNEL_ID = -1004335535216
 
 COUNTER_FILE = "counter.txt"
 
-# Render automatically provides this variable.
 RENDER_URL = os.getenv("RENDER_EXTERNAL_URL")
 
 if not RENDER_URL:
@@ -43,15 +41,6 @@ if not RENDER_URL:
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
-# Stores messages waiting for your decision.
-#
-# moderation_message_id -> {
-#     "type": "text" / "media",
-#     "text": "...",
-#     "chat_id": ...,
-#     "message_id": ...,
-#     "number": ...
-# }
 pending_messages = {}
 
 
@@ -70,6 +59,11 @@ def get_next_number():
         file.write(str(number + 1))
 
     return number
+
+
+def set_counter(number):
+    with open(COUNTER_FILE, "w", encoding="utf-8") as file:
+        file.write(str(number))
 
 
 # =========================
@@ -94,19 +88,59 @@ def moderation_keyboard():
 
 
 # =========================
-# TEXT MESSAGES
+# SET COUNTER COMMAND
 # =========================
 
 @dp.message()
 async def handle_message(message: Message):
 
-    # -------------------------
+    # Only the admin can use /setcounter
+    if message.from_user and message.from_user.id == ADMIN_ID:
+        if message.text and message.text.startswith("/setcounter"):
+
+            parts = message.text.split()
+
+            if len(parts) != 2:
+                await message.answer(
+                    "❌ Usage:\n"
+                    "/setcounter 100"
+                )
+                return
+
+            try:
+                new_number = int(parts[1])
+
+                if new_number < 1:
+                    raise ValueError
+
+            except ValueError:
+                await message.answer(
+                    "❌ Please enter a positive whole number.\n\n"
+                    "Example:\n"
+                    "/setcounter 100"
+                )
+                return
+
+            set_counter(new_number)
+
+            await message.answer(
+                f"✅ Counter updated.\n\n"
+                f"The next message will be #{new_number:03d}."
+            )
+
+            return
+
+    # =========================
+    # EVERY MESSAGE GETS A NUMBER
+    # =========================
+
+    number = get_next_number()
+
+    # =========================
     # TEXT
-    # -------------------------
+    # =========================
 
     if message.text:
-
-        number = get_next_number()
 
         formatted_text = (
             f"#{number:03d}\n\n"
@@ -131,12 +165,11 @@ async def handle_message(message: Message):
 
         return
 
-    # -------------------------
+    # =========================
     # MEDIA / FILE / VOICE ETC.
-    # -------------------------
+    # =========================
 
-    # Forward the original message to the admin.
-    forwarded_message = await message.forward(
+    await message.forward(
         chat_id=ADMIN_ID
     )
 
@@ -144,7 +177,7 @@ async def handle_message(message: Message):
         chat_id=ADMIN_ID,
         text=(
             "📎 <b>New media message</b>\n\n"
-            "The message above is waiting for moderation."
+            f"Number: #{number:03d}\n\n""The message above is waiting for moderation."
         ),
         parse_mode="HTML",
         reply_markup=moderation_keyboard(),
@@ -154,6 +187,7 @@ async def handle_message(message: Message):
         "type": "media",
         "chat_id": message.chat.id,
         "message_id": message.message_id,
+        "number": number,
     }
 
 
@@ -184,11 +218,19 @@ async def handle_callback(callback: CallbackQuery):
         if data["type"] == "text":
 
             await bot.send_message(
-                chat_id=CHANNEL_ID, text=data["text"]
+                chat_id=CHANNEL_ID,
+                text=data["text"]
             )
 
         elif data["type"] == "media":
 
+            # Publish the number first
+            await bot.send_message(
+                chat_id=CHANNEL_ID,
+                text=f"#{data['number']:03d}"
+            )
+
+            # Then publish the original media
             await bot.forward_message(
                 chat_id=CHANNEL_ID,
                 from_chat_id=data["chat_id"],
@@ -247,7 +289,6 @@ async def lifespan(app: FastAPI):
     yield
 
     await bot.delete_webhook()
-
     await bot.session.close()
 
 
