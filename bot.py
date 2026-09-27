@@ -28,10 +28,10 @@ CHANNEL_ID = -1004335535216
 
 COUNTER_FILE = "counter.txt"
 
-RENDER_URL = os.getenv("RENDER_EXTERNAL_URL")
+RENDER_URL = os.getenv("RENDER_URL")
 
 if not RENDER_URL:
-    raise RuntimeError("RENDER_EXTERNAL_URL is not set")
+    raise RuntimeError("RENDER_URL is not set")
 
 
 # =========================
