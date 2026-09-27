@@ -1,51 +1,79 @@
 import asyncio
 import os
+from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
-from aiogram import Bot, Dispatcher, F
+from fastapi import FastAPI, Request
+from aiogram import Bot, Dispatcher
 from aiogram.types import (
     Message,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
     CallbackQuery,
+    Update,
 )
 
 load_dotenv()
 
+# =========================
+# SETTINGS
+# =========================
+
 TOKEN = os.getenv("BOT_TOKEN")
+
+if not TOKEN:
+    raise RuntimeError("BOT_TOKEN is not set")
 
 ADMIN_ID = 6755423430
 CHANNEL_ID = -1004335535216
 
 COUNTER_FILE = "counter.txt"
 
+# Render automatically provides this variable.
+RENDER_URL = os.getenv("RENDER_EXTERNAL_URL")
+
+if not RENDER_URL:
+    raise RuntimeError("RENDER_EXTERNAL_URL is not set")
+
+
+# =========================
+# BOT
+# =========================
+
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
-# Сообщения, ожидающие модерации
+# Stores messages waiting for your decision.
+#
+# moderation_message_id -> {
+#     "type": "text" / "media",
+#     "text": "...",
+#     "chat_id": ...,
+#     "message_id": ...,
+#     "number": ...
+# }
 pending_messages = {}
 
 
 # =========================
-# НУМЕРАЦИЯ
+# COUNTER
 # =========================
 
 def get_next_number():
-    if not os.path.exists(COUNTER_FILE):
-        number = 1
-    else:
+    try:
         with open(COUNTER_FILE, "r", encoding="utf-8") as file:
-            content = file.read().strip()
-            number = int(content) + 1 if content else 1
+            number = int(file.read().strip())
+    except (FileNotFoundError, ValueError):
+        number = 1
 
     with open(COUNTER_FILE, "w", encoding="utf-8") as file:
-        file.write(str(number))
+        file.write(str(number + 1))
 
     return number
 
 
 # =========================
-# КНОПКИ
+# MODERATION KEYBOARD
 # =========================
 
 def moderation_keyboard():
@@ -53,11 +81,11 @@ def moderation_keyboard():
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="✅ Опубликовать",
+                    text="✅ Publish",
                     callback_data="publish"
                 ),
                 InlineKeyboardButton(
-                    text="❌ Отклонить",
+                    text="❌ Reject",
                     callback_data="reject"
                 ),
             ]
@@ -66,19 +94,15 @@ def moderation_keyboard():
 
 
 # =========================
-# ПОЛУЧЕНИЕ СООБЩЕНИЙ
+# TEXT MESSAGES
 # =========================
 
 @dp.message()
-async def receive_message(message: Message):
+async def handle_message(message: Message):
 
-    # Игнорируем сообщения от ботов
-    if message.from_user and message.from_user.is_bot:
-        return
-
-    # =========================
-    # ТЕКСТ
-    # =========================
+    # -------------------------
+    # TEXT
+    # -------------------------
 
     if message.text:
 
@@ -89,154 +113,180 @@ async def receive_message(message: Message):
             f"{message.text}"
         )
 
-        # Сначала отправляем сообщение админу
         moderation_message = await bot.send_message(
-            ADMIN_ID,
-            f"📝 Новое сообщение на модерацию:\n\n"
-            f"{formatted_text}",
-            reply_markup=moderation_keyboard()
+            chat_id=ADMIN_ID,
+            text=(
+                "📝 <b>New text message</b>\n\n"
+                f"{formatted_text}"
+            ),
+            parse_mode="HTML",
+            reply_markup=moderation_keyboard(),
         )
 
-        # Используем ID сообщения АДМИНУ
-        # как ключ
         pending_messages[moderation_message.message_id] = {
             "type": "text",
-            "content": formatted_text,
+            "text": formatted_text,
+            "number": number,
         }
 
-        await message.answer(
-            "Спасибо! Сообщение отправлено на модерацию."
-        )
-
         return
 
-    # =========================
-    # МЕДИА
-    # =========================
+    # -------------------------
+    # MEDIA / FILE / VOICE ETC.
+    # -------------------------
 
-    forwarded_message = await bot.forward_message(
-        chat_id=ADMIN_ID,
-        from_chat_id=message.chat.id,
-        message_id=message.message_id
+    # Forward the original message to the admin.
+    forwarded_message = await message.forward(
+        chat_id=ADMIN_ID
     )
 
-    # Отдельно отправляем кнопки
     moderation_message = await bot.send_message(
-        ADMIN_ID,
-        "⚠️ Это не текстовое сообщение.\n"
-        "Оно не публикуется автоматически.",
-        reply_markup=moderation_keyboard()
+        chat_id=ADMIN_ID,
+        text=(
+            "📎 <b>New media message</b>\n\n"
+            "The message above is waiting for moderation."
+        ),
+        parse_mode="HTML",
+        reply_markup=moderation_keyboard(),
     )
 
-    # Кнопки привязаны именно к moderation_message
     pending_messages[moderation_message.message_id] = {
         "type": "media",
-        "original_chat_id": message.chat.id,
-        "original_message_id": message.message_id,
+        "chat_id": message.chat.id,
+        "message_id": message.message_id,
     }
 
-    await message.answer(
-        "Сообщение отправлено на ручную модерацию."
-    )
-
 
 # =========================
-# ОПУБЛИКОВАТЬ
+# MODERATION BUTTONS
 # =========================
 
-@dp.callback_query(F.data == "publish")
-async def publish_message(callback: CallbackQuery):
+@dp.callback_query()
+async def handle_callback(callback: CallbackQuery):
 
-    # Проверяем администратора
-    if callback.from_user.id != ADMIN_ID:
-        await callback.answer(
-            "Нет доступа.",
-            show_alert=True
-        )
-        return
-
-    # ID сообщения, на котором находится кнопка
     moderation_message_id = callback.message.message_id
 
-    # Ищем соответствующие данные
     data = pending_messages.get(moderation_message_id)
 
     if not data:
         await callback.answer(
-            "Данные сообщения не найдены.",
+            "This message is no longer pending.",
             show_alert=True
         )
         return
 
     # =========================
-    # ТЕКСТ
+    # PUBLISH
     # =========================
 
-    if data["type"] == "text":
+    if callback.data == "publish":
 
-        await bot.send_message(CHANNEL_ID,
-            data["content"]
+        if data["type"] == "text":
+
+            await bot.send_message(
+                chat_id=CHANNEL_ID, text=data["text"]
+            )
+
+        elif data["type"] == "media":
+
+            await bot.forward_message(
+                chat_id=CHANNEL_ID,
+                from_chat_id=data["chat_id"],
+                message_id=data["message_id"],
+            )
+
+        await callback.message.edit_reply_markup(
+            reply_markup=None
         )
+
+        await callback.message.answer(
+            "✅ Published."
+        )
+
+        del pending_messages[moderation_message_id]
+
+        await callback.answer("Published!")
 
     # =========================
-    # МЕДИА
+    # REJECT
     # =========================
 
-    elif data["type"] == "media":
+    elif callback.data == "reject":
 
-        await bot.forward_message(
-            chat_id=CHANNEL_ID,
-            from_chat_id=data["original_chat_id"],
-            message_id=data["original_message_id"]
+        await callback.message.edit_reply_markup(
+            reply_markup=None
         )
 
-    # Удаляем из ожидающих
-    del pending_messages[moderation_message_id]
-
-    # Убираем кнопки
-    await callback.message.edit_reply_markup(
-        reply_markup=None
-    )
-
-    await callback.answer("Опубликовано ✅")
-
-
-# =========================
-# ОТКЛОНИТЬ
-# =========================
-
-@dp.callback_query(F.data == "reject")
-async def reject_message(callback: CallbackQuery):
-
-    if callback.from_user.id != ADMIN_ID:
-        await callback.answer(
-            "Нет доступа.",
-            show_alert=True
+        await callback.message.answer(
+            "❌ Rejected."
         )
-        return
 
-    moderation_message_id = callback.message.message_id
+        del pending_messages[moderation_message_id]
 
-    pending_messages.pop(
-        moderation_message_id,
-        None
-    )
-
-    await callback.message.edit_reply_markup(
-        reply_markup=None
-    )
-
-    await callback.answer("Отклонено ❌")
+        await callback.answer("Rejected!")
 
 
 # =========================
-# ЗАПУСК
+# RENDER WEBHOOK
 # =========================
 
-async def main():
-    print("Бот запущен...")
-    await dp.start_polling(bot)
+WEBHOOK_PATH = "/webhook"
 
 
-if __name__ == "__main__":
-    asyncio.run(main())
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+
+    webhook_url = f"{RENDER_URL}{WEBHOOK_PATH}"
+
+    await bot.set_webhook(
+        url=webhook_url
+    )
+
+    print(f"Webhook set: {webhook_url}")
+
+    yield
+
+    await bot.delete_webhook()
+
+    await bot.session.close()
+
+
+app = FastAPI(
+    lifespan=lifespan
+)
+
+
+# =========================
+# HEALTH CHECK
+# =========================
+
+@app.get("/")
+async def root():
+    return {
+        "status": "ok",
+        "message": "Telegram moderation bot is running"
+    }
+
+
+# =========================
+# TELEGRAM WEBHOOK
+# =========================
+
+@app.post(WEBHOOK_PATH)
+async def telegram_webhook(request: Request):
+
+    data = await request.json()
+
+    update = Update.model_validate(
+        data,
+        context={"bot": bot}
+    )
+
+    await dp.feed_update(
+        bot,
+        update
+    )
+
+    return {
+        "ok": True
+    }
