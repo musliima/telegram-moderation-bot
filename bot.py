@@ -41,8 +41,6 @@ if not RENDER_URL:
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
-pending_messages = {}
-
 
 # =========================
 # COUNTER
@@ -70,17 +68,28 @@ def set_counter(number):
 # MODERATION KEYBOARD
 # =========================
 
-def moderation_keyboard():
+def moderation_keyboard(
+    message_type,
+    number,
+    chat_id=0,
+    message_id=0
+):
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
                     text="✅ Publish",
-                    callback_data="publish"
+                    callback_data=(
+                        f"publish|{message_type}|{number}|"
+                        f"{chat_id}|{message_id}"
+                    )
                 ),
                 InlineKeyboardButton(
                     text="❌ Reject",
-                    callback_data="reject"
+                    callback_data=(
+                        f"reject|{message_type}|{number}|"
+                        f"{chat_id}|{message_id}"
+                    )
                 ),
             ]
         ]
@@ -147,21 +156,24 @@ async def handle_message(message: Message):
             f"{message.text}"
         )
 
-        moderation_message = await bot.send_message(
+        await bot.send_message(
             chat_id=ADMIN_ID,
             text=(
                 "📝 <b>New text message</b>\n\n"
                 f"{formatted_text}"
             ),
             parse_mode="HTML",
-            reply_markup=moderation_keyboard(),
+            reply_markup=moderation_keyboard(
+                message_type="text",
+                number=number,
+                chat_id=message.chat.id,
+                message_id=message.message_id,
+            ),
         )
 
-        pending_messages[moderation_message.message_id] = {
-            "type": "text",
-            "text": formatted_text,
-            "number": number,
-        }
+        await message.answer(
+            f"✅ Your message #{number:03d} has been received and is waiting for moderation."
+        )
 
         return
 
@@ -173,22 +185,25 @@ async def handle_message(message: Message):
         chat_id=ADMIN_ID
     )
 
-    moderation_message = await bot.send_message(
+    await bot.send_message(
         chat_id=ADMIN_ID,
         text=(
             "📎 <b>New media message</b>\n\n"
-            f"Number: #{number:03d}\n\n""The message above is waiting for moderation."
+            f"Number: #{number:03d}\n\n"
+            "The message above is waiting for moderation."
         ),
         parse_mode="HTML",
-        reply_markup=moderation_keyboard(),
+        reply_markup=moderation_keyboard(
+            message_type="media",
+            number=number,
+            chat_id=message.chat.id,
+            message_id=message.message_id,
+        ),
     )
 
-    pending_messages[moderation_message.message_id] = {
-        "type": "media",
-        "chat_id": message.chat.id,
-        "message_id": message.message_id,
-        "number": number,
-    }
+    await message.answer(
+        f"✅ Your message #{number:03d} has been received and is waiting for moderation."
+    )
 
 
 # =========================
@@ -198,11 +213,27 @@ async def handle_message(message: Message):
 @dp.callback_query()
 async def handle_callback(callback: CallbackQuery):
 
-    moderation_message_id = callback.message.message_id
+    if not callback.data:
+        return
 
-    data = pending_messages.get(moderation_message_id)
+    parts = callback.data.split("|")
 
-    if not data:
+    if len(parts) != 5:
+        await callback.answer(
+            "This message is no longer pending.",
+            show_alert=True
+        )
+        return
+
+    action = parts[0]
+    message_type = parts[1]
+
+    try:
+        number = int(parts[2])
+        original_chat_id = int(parts[3])
+        original_message_id = int(parts[4])
+
+    except ValueError:
         await callback.answer(
             "This message is no longer pending.",
             show_alert=True
@@ -213,28 +244,37 @@ async def handle_callback(callback: CallbackQuery):
     # PUBLISH
     # =========================
 
-    if callback.data == "publish":
+    if action == "publish":
 
-        if data["type"] == "text":
+        if message_type == "text":
+
+            prefix = "📝 New text message\n\n"
+
+            moderation_text = callback.message.text or ""
+
+            if moderation_text.startswith(prefix):
+                formatted_text = moderation_text[len(prefix):]
+            else:
+                formatted_text = moderation_text
 
             await bot.send_message(
                 chat_id=CHANNEL_ID,
-                text=data["text"]
+                text=formatted_text
             )
 
-        elif data["type"] == "media":
+        elif message_type == "media":
 
             # Publish the number first
             await bot.send_message(
                 chat_id=CHANNEL_ID,
-                text=f"#{data['number']:03d}"
+                text=f"#{number:03d}"
             )
 
             # Then publish the original media
             await bot.forward_message(
                 chat_id=CHANNEL_ID,
-                from_chat_id=data["chat_id"],
-                message_id=data["message_id"],
+                from_chat_id=original_chat_id,
+                message_id=original_message_id,
             )
 
         await callback.message.edit_reply_markup(
@@ -245,15 +285,13 @@ async def handle_callback(callback: CallbackQuery):
             "✅ Published."
         )
 
-        del pending_messages[moderation_message_id]
-
         await callback.answer("Published!")
 
     # =========================
     # REJECT
     # =========================
 
-    elif callback.data == "reject":
+    elif action == "reject":
 
         await callback.message.edit_reply_markup(
             reply_markup=None
@@ -262,8 +300,6 @@ async def handle_callback(callback: CallbackQuery):
         await callback.message.answer(
             "❌ Rejected."
         )
-
-        del pending_messages[moderation_message_id]
 
         await callback.answer("Rejected!")
 
@@ -288,7 +324,8 @@ async def lifespan(app: FastAPI):
 
     yield
 
-    await bot.delete_webhook()
+    # IMPORTANT:
+    # Do not delete the webhook here.
     await bot.session.close()
 
 
