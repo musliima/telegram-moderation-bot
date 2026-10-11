@@ -183,6 +183,16 @@ async def handle_message(message: Message):
             "/start",
             f"/start@{(await bot.get_me()).username.lower()}"
         ):
+            await message.answer(
+                "👋 <b>Welcome!</b>\n\n"
+                "You can use this bot to submit messages for publication.\n\n"
+                "📌 <b>Please follow the rules:</b>\n\n"
+                "• Be mindful and respectful.\n"
+                "• Do not submit misinformation, spam, scams, or abusive language.\n"
+                "• Send your message only once and be patient.\n\n"
+                "✅ If your message complies with the rules, it will be published.",
+                parse_mode="HTML"
+            )
             return
 
 
