@@ -53,7 +53,7 @@ if not WEBHOOK_SECRET:
 
 
 ADMIN_ID = 6755423430
-CHANNEL_ID = -1004335535216
+CHANNEL_ID = "@Turinanonym"
 
 COUNTER_FILE = "counter.txt"
 
