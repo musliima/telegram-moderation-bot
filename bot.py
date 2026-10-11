@@ -70,9 +70,8 @@ def set_counter(number):
 
 def moderation_keyboard(
     message_type,
-    number,
-    chat_id=0,
-    message_id=0
+    chat_id,
+    message_id
 ):
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -80,14 +79,14 @@ def moderation_keyboard(
                 InlineKeyboardButton(
                     text="✅ Publish",
                     callback_data=(
-                        f"publish|{message_type}|{number}|"
+                        f"publish|{message_type}|"
                         f"{chat_id}|{message_id}"
                     )
                 ),
                 InlineKeyboardButton(
                     text="❌ Reject",
                     callback_data=(
-                        f"reject|{message_type}|{number}|"
+                        f"reject|{message_type}|"
                         f"{chat_id}|{message_id}"
                     )
                 ),
@@ -97,13 +96,16 @@ def moderation_keyboard(
 
 
 # =========================
-# SET COUNTER COMMAND
+# MESSAGE HANDLER
 # =========================
 
 @dp.message()
 async def handle_message(message: Message):
 
-    # Only the admin can use /setcounter
+    # =========================
+    # /setcounter
+    # =========================
+
     if message.from_user and message.from_user.id == ADMIN_ID:
         if message.text and message.text.startswith("/setcounter"):
 
@@ -112,7 +114,7 @@ async def handle_message(message: Message):
             if len(parts) != 2:
                 await message.answer(
                     "❌ Usage:\n"
-                    "/setcounter 100"
+                    "/setcounter 122"
                 )
                 return
 
@@ -126,7 +128,7 @@ async def handle_message(message: Message):
                 await message.answer(
                     "❌ Please enter a positive whole number.\n\n"
                     "Example:\n"
-                    "/setcounter 100"
+                    "/setcounter 122"
                 )
                 return
 
@@ -134,16 +136,10 @@ async def handle_message(message: Message):
 
             await message.answer(
                 f"✅ Counter updated.\n\n"
-                f"The next message will be #{new_number:03d}."
+                f"The next published message will be #{new_number:03d}."
             )
 
             return
-
-    # =========================
-    # EVERY MESSAGE GETS A NUMBER
-    # =========================
-
-    number = get_next_number()
 
     # =========================
     # TEXT
@@ -151,28 +147,22 @@ async def handle_message(message: Message):
 
     if message.text:
 
-        formatted_text = (
-            f"#{number:03d}\n\n"
-            f"{message.text}"
-        )
-
         await bot.send_message(
             chat_id=ADMIN_ID,
             text=(
                 "📝 <b>New text message</b>\n\n"
-                f"{formatted_text}"
+                f"{message.text}"
             ),
             parse_mode="HTML",
             reply_markup=moderation_keyboard(
                 message_type="text",
-                number=number,
                 chat_id=message.chat.id,
                 message_id=message.message_id,
             ),
         )
 
         await message.answer(
-            f"✅ Your message #{number:03d} has been received and is waiting for moderation."
+            "✅ Your message has been received and is waiting for moderation."
         )
 
         return
@@ -189,20 +179,18 @@ async def handle_message(message: Message):
         chat_id=ADMIN_ID,
         text=(
             "📎 <b>New media message</b>\n\n"
-            f"Number: #{number:03d}\n\n"
             "The message above is waiting for moderation."
         ),
         parse_mode="HTML",
         reply_markup=moderation_keyboard(
             message_type="media",
-            number=number,
             chat_id=message.chat.id,
             message_id=message.message_id,
         ),
     )
 
     await message.answer(
-        f"✅ Your message #{number:03d} has been received and is waiting for moderation."
+        "✅ Your message has been received and is waiting for moderation."
     )
 
 
@@ -218,9 +206,9 @@ async def handle_callback(callback: CallbackQuery):
 
     parts = callback.data.split("|")
 
-    if len(parts) != 5:
+    if len(parts) != 4:
         await callback.answer(
-            "This message is no longer pending.",
+            "This moderation message is invalid.",
             show_alert=True
         )
         return
@@ -229,13 +217,12 @@ async def handle_callback(callback: CallbackQuery):
     message_type = parts[1]
 
     try:
-        number = int(parts[2])
-        original_chat_id = int(parts[3])
-        original_message_id = int(parts[4])
+        original_chat_id = int(parts[2])
+        original_message_id = int(parts[3])
 
     except ValueError:
         await callback.answer(
-            "This message is no longer pending.",
+            "This moderation message is invalid.",
             show_alert=True
         )
         return
@@ -246,6 +233,10 @@ async def handle_callback(callback: CallbackQuery):
 
     if action == "publish":
 
+        # Number is assigned NOW,
+        # at publication time.
+        number = get_next_number()
+
         if message_type == "text":
 
             prefix = "📝 New text message\n\n"
@@ -253,18 +244,21 @@ async def handle_callback(callback: CallbackQuery):
             moderation_text = callback.message.text or ""
 
             if moderation_text.startswith(prefix):
-                formatted_text = moderation_text[len(prefix):]
+                original_text = moderation_text[len(prefix):]
             else:
-                formatted_text = moderation_text
+                original_text = moderation_text
 
             await bot.send_message(
                 chat_id=CHANNEL_ID,
-                text=formatted_text
+                text=(
+                    f"#{number:03d}\n\n"
+                    f"{original_text}"
+                )
             )
 
         elif message_type == "media":
 
-            # Publish the number first
+            # First publish the number
             await bot.send_message(
                 chat_id=CHANNEL_ID,
                 text=f"#{number:03d}"
@@ -282,10 +276,12 @@ async def handle_callback(callback: CallbackQuery):
         )
 
         await callback.message.answer(
-            "✅ Published."
+            f"✅ Published as #{number:03d}."
         )
 
-        await callback.answer("Published!")
+        await callback.answer(
+            f"Published as #{number:03d}!"
+        )
 
     # =========================
     # REJECT
@@ -301,7 +297,9 @@ async def handle_callback(callback: CallbackQuery):
             "❌ Rejected."
         )
 
-        await callback.answer("Rejected!")
+        await callback.answer(
+            "Rejected!"
+        )
 
 
 # =========================
@@ -324,8 +322,6 @@ async def lifespan(app: FastAPI):
 
     yield
 
-    # IMPORTANT:
-    # Do not delete the webhook here.
     await bot.session.close()
 
 
