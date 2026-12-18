@@ -1,13 +1,17 @@
 import os
 import html
 import time
+import hmac
 import asyncio
 import logging
+
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request, HTTPException
+from openai import AsyncOpenAI
+
 from aiogram import Bot, Dispatcher
 from aiogram.types import (
     Message,
@@ -41,6 +45,7 @@ logger = logging.getLogger(__name__)
 TOKEN = os.getenv("BOT_TOKEN")
 RENDER_URL = os.getenv("RENDER_URL")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 
 if not TOKEN:
     raise RuntimeError("BOT_TOKEN is not set")
@@ -51,27 +56,61 @@ if not RENDER_URL:
 if not WEBHOOK_SECRET:
     raise RuntimeError("WEBHOOK_SECRET is not set")
 
+if not OPENAI_API_KEY:
+    raise RuntimeError("OPENAI_API_KEY is not set")
+
 
 ADMIN_ID = 6755423430
-CHANNEL_ID = "@Turinanonym"
+CHANNEL_ID = -1004335535216
 
 COUNTER_FILE = "counter.txt"
 
 
 # =========================================================
-# BOT
+# BOT AND AI CLIENT
 # =========================================================
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
+
+ai_client = AsyncOpenAI(
+    api_key=OPENAI_API_KEY,
+    timeout=8.0,
+    max_retries=0
+)
+
+
+# =========================================================
+# AI CONTENT MODERATION
+# =========================================================
+
+async def moderate_text(text):
+
+    try:
+
+        response = await ai_client.moderations.create(
+            model="omni-moderation-latest",
+            input=text
+        )
+
+        result = response.results[0]
+
+        if result.flagged:
+            return "flagged"
+
+        return "normal"
+
+    except Exception:
+
+        logger.warning("AI moderation unavailable")
+
+        return "unavailable"
 
 
 # =========================================================
 # RATE LIMITING
 # =========================================================
 
-# Maximum number of messages a user may send
-# during RATE_LIMIT_WINDOW seconds.
 RATE_LIMIT_COUNT = 10
 RATE_LIMIT_WINDOW = 60
 
@@ -84,8 +123,10 @@ def is_rate_limited(user_id: int) -> bool:
 
     timestamps = user_message_times[user_id]
 
-    # Remove timestamps older than the rate-limit window.
-    while timestamps and now - timestamps[0] > RATE_LIMIT_WINDOW:
+    while (
+        timestamps
+        and now - timestamps[0] > RATE_LIMIT_WINDOW
+    ):
         timestamps.popleft()
 
     if len(timestamps) >= RATE_LIMIT_COUNT:
@@ -100,36 +141,39 @@ def is_rate_limited(user_id: int) -> bool:
 # COUNTER
 # =========================================================
 
-# Prevent two Publish clicks from obtaining
-# the same number at the same time.
-counter_lock = asyncio.Lock()
+publication_lock = asyncio.Lock()
 
 
-def read_and_increment_counter():
+def get_current_number():
 
     try:
-        with open(COUNTER_FILE, "r", encoding="utf-8") as file:
-            number = int(file.read().strip())
+
+        with open(
+            COUNTER_FILE,
+            "r",
+            encoding="utf-8"
+        ) as file:
+
+            return int(file.read().strip())
 
     except (FileNotFoundError, ValueError):
-        number = 1
 
-    with open(COUNTER_FILE, "w", encoding="utf-8") as file:
-        file.write(str(number + 1))
-
-    return number
-
-
-async def get_next_number():
-
-    async with counter_lock:
-        return read_and_increment_counter()
+        return 1
 
 
 def set_counter(number):
 
-    with open(COUNTER_FILE, "w", encoding="utf-8") as file:
+    temporary_file = COUNTER_FILE + ".tmp"
+
+    with open(
+        temporary_file,
+        "w",
+        encoding="utf-8"
+    ) as file:
+
         file.write(str(number))
+
+    os.replace(temporary_file, COUNTER_FILE)
 
 
 # =========================================================
@@ -177,23 +221,14 @@ async def handle_message(message: Message):
 
     if message.text:
 
-        command = message.text.strip().split()[0].lower()
+        parts = message.text.strip().split()
 
-        if command in (
-            "/start",
-            f"/start@{(await bot.get_me()).username.lower()}"
-        ):
-            await message.answer(
-                "👋 <b>Welcome!</b>\n\n"
-                "You can use this bot to submit messages for publication.\n\n"
-                "📌 <b>Please follow the rules:</b>\n\n"
-                "• Be mindful and respectful.\n"
-                "• Do not submit misinformation, spam, scams, or abusive language.\n"
-                "• Send your message only once and be patient.\n\n"
-                "✅ If your message complies with the rules, it will be published.",
-                parse_mode="HTML"
-            )
-            return
+        if parts:
+
+            command = parts[0].split("@")[0].lower()
+
+            if command == "/start":
+                return
 
 
     # -----------------------------------------------------
@@ -204,7 +239,7 @@ async def handle_message(message: Message):
         message.from_user
         and message.from_user.id == ADMIN_ID
         and message.text
-        and message.text.startswith("/setcounter")
+        and message.text.split()[0] == "/setcounter"
     ):
 
         parts = message.text.split()
@@ -235,7 +270,9 @@ async def handle_message(message: Message):
 
             return
 
-        set_counter(new_number)
+        async with publication_lock:
+
+            set_counter(new_number)
 
         await message.answer(
             f"✅ Counter updated.\n\n"
@@ -247,14 +284,13 @@ async def handle_message(message: Message):
 
 
     # -----------------------------------------------------
-    # RATE LIMIT
+    # RATE LIMITING
     # -----------------------------------------------------
 
     if message.from_user:
 
         user_id = message.from_user.id
 
-        # Do not rate-limit the admin.
         if user_id != ADMIN_ID:
 
             if is_rate_limited(user_id):
@@ -268,21 +304,57 @@ async def handle_message(message: Message):
 
 
     # -----------------------------------------------------
-    # TEXT MESSAGE
+    # TEXT MESSAGE + AI MODERATION
     # -----------------------------------------------------
 
     if message.text:
 
-        # Escape user text so HTML tags sent by a user
-        # cannot interfere with Telegram formatting.
         safe_text = html.escape(message.text)
+
+        moderation_status = await moderate_text(
+            message.text
+        )
+
+        # Potentially inappropriate message
+        if moderation_status == "flagged":
+
+            header = (
+                "⚠️ <b>AI-flagged text message</b>\n"
+                "Potentially inappropriate content."
+            )
+
+            safe_text = (
+                f"<tg-spoiler>"
+                f"{safe_text}"
+                f"</tg-spoiler>"
+            )
+
+        # AI unavailable: hide content as a precaution
+        elif moderation_status == "unavailable":
+
+            header = (
+                "⚠️ <b>AI check unavailable</b>\n"
+                "Please review carefully."
+            )
+
+            safe_text = (
+                f"<tg-spoiler>"
+                f"{safe_text}"
+                f"</tg-spoiler>"
+            )
+
+        # Normal message
+        else:
+
+            header = "📝 <b>New text message</b>"
+
 
         try:
 
             await bot.send_message(
                 chat_id=ADMIN_ID,
                 text=(
-                    "📝 <b>New text message</b>\n\n"
+                    f"{header}\n\n"
                     f"{safe_text}"
                 ),
                 parse_mode="HTML",
@@ -293,6 +365,21 @@ async def handle_message(message: Message):
                 ),
             )
 
+        except TelegramAPIError:
+
+            logger.exception(
+                "Failed to submit text for moderation"
+            )
+
+            await message.answer(
+                "❌ Something went wrong while submitting "
+                "your message. Please try again."
+            )
+
+            return
+
+        try:
+
             await message.answer(
                 "✅ Your message has been received "
                 "and is waiting for moderation."
@@ -300,18 +387,9 @@ async def handle_message(message: Message):
 
         except TelegramAPIError:
 
-            logger.exception(
-                "Failed to process text message from user %s",
-                message.from_user.id if message.from_user else "unknown"
+            logger.warning(
+                "Could not deliver user confirmation"
             )
-
-            try:
-                await message.answer(
-                    "❌ Something went wrong while submitting "
-                    "your message. Please try again."
-                )
-            except TelegramAPIError:
-                pass
 
         return
 
@@ -330,7 +408,8 @@ async def handle_message(message: Message):
             chat_id=ADMIN_ID,
             text=(
                 "📎 <b>New media message</b>\n\n"
-                "The message above is waiting for moderation."
+                "The message above is waiting for moderation.\n"
+                "AI media screening is not available."
             ),
             parse_mode="HTML",
             reply_markup=moderation_keyboard(
@@ -340,6 +419,21 @@ async def handle_message(message: Message):
             ),
         )
 
+    except TelegramAPIError:
+
+        logger.exception(
+            "Failed to submit media for moderation"
+        )
+
+        await message.answer(
+            "❌ Something went wrong while submitting "
+            "your message. Please try again."
+        )
+
+        return
+
+    try:
+
         await message.answer(
             "✅ Your message has been received "
             "and is waiting for moderation."
@@ -347,18 +441,9 @@ async def handle_message(message: Message):
 
     except TelegramAPIError:
 
-        logger.exception(
-            "Failed to process media message from user %s",
-            message.from_user.id if message.from_user else "unknown"
+        logger.warning(
+            "Could not deliver user confirmation"
         )
-
-        try:
-            await message.answer(
-                "❌ Something went wrong while submitting "
-                "your message. Please try again."
-            )
-        except TelegramAPIError:
-            pass
 
 
 # =========================================================
@@ -368,14 +453,8 @@ async def handle_message(message: Message):
 @dp.callback_query()
 async def handle_callback(callback: CallbackQuery):
 
-    # -----------------------------------------------------
-    # ONLY ADMIN MAY USE THE BUTTONS
-    # -----------------------------------------------------
-
-    if (
-        not callback.from_user
-        or callback.from_user.id != ADMIN_ID
-    ):
+    # Only admin may moderate messages.
+    if callback.from_user.id != ADMIN_ID:
 
         await callback.answer(
             "You are not allowed to perform this action.",
@@ -384,13 +463,14 @@ async def handle_callback(callback: CallbackQuery):
 
         return
 
-
-    if not callback.data:
+    if (
+        not callback.data
+        or not isinstance(callback.message, Message)
+        or callback.message.chat.id != ADMIN_ID
+    ):
         return
 
-
     parts = callback.data.split("|")
-
 
     if len(parts) != 4:
 
@@ -401,10 +481,20 @@ async def handle_callback(callback: CallbackQuery):
 
         return
 
-
     action = parts[0]
     message_type = parts[1]
 
+    if (
+        action not in ("publish", "reject")
+        or message_type not in ("text", "media")
+    ):
+
+        await callback.answer(
+            "Invalid moderation action.",
+            show_alert=True
+        )
+
+        return
 
     try:
 
@@ -421,53 +511,76 @@ async def handle_callback(callback: CallbackQuery):
         return
 
 
-    # =====================================================
-    # PUBLISH
-    # =====================================================
+    # -----------------------------------------------------
+    # PUBLISH / REJECT LOCK
+    # -----------------------------------------------------
 
-    if action == "publish":
+    async with publication_lock:
 
-        # Answer quickly so Telegram knows the callback
-        # was received.
-        await callback.answer(
-            "Publishing..."
-        )
+        # Remove buttons before processing to reduce
+        # accidental duplicate publications.
 
         try:
 
-            # Remove the buttons FIRST.
-            # This prevents accidental double clicks.
             await callback.message.edit_reply_markup(
                 reply_markup=None
             )
 
+        except TelegramAPIError:
 
-            # Number is assigned only now.
-            number = await get_next_number()
+            await callback.answer(
+                "This message may already have been moderated.",
+                show_alert=True
+            )
+
+            return
 
 
-            # -------------------------------------------------
+        # =================================================
+        # REJECT
+        # =================================================
+
+        if action == "reject":
+
+            await callback.answer("Rejected!")
+
+            await callback.message.answer(
+                "❌ Rejected."
+            )
+
+            return
+
+
+        # =================================================
+        # PUBLISH
+        # =================================================
+
+        await callback.answer("Publishing...")
+
+        number = get_current_number()
+
+        publication_started = False
+
+        try:
+
+            # ---------------------------------------------
             # TEXT
-            # -------------------------------------------------
+            # ---------------------------------------------
 
             if message_type == "text":
-
-                prefix = "📝 New text message\n\n"
 
                 moderation_text = (
                     callback.message.text or ""
                 )
 
-                if moderation_text.startswith(prefix):
+                # Remove the moderation header,
+                # including any AI warning.
+                original_text = moderation_text.partition(
+                    "\n\n"
+                )[2]
 
-                    original_text = moderation_text[
-                        len(prefix):
-                    ]
-
-                else:
-
-                    original_text = moderation_text
-
+                if not original_text:
+                    raise ValueError("Missing original text")
 
                 await bot.send_message(
                     chat_id=CHANNEL_ID,
@@ -477,67 +590,83 @@ async def handle_callback(callback: CallbackQuery):
                     )
                 )
 
+                publication_started = True
 
-            # -------------------------------------------------
+
+            # ---------------------------------------------
             # MEDIA
-            # -------------------------------------------------
+            # ---------------------------------------------
 
             elif message_type == "media":
 
-                await bot.send_message(
+                number_message = await bot.send_message(
                     chat_id=CHANNEL_ID,
                     text=f"#{number:03d}"
                 )
 
-                await bot.forward_message(
-                    chat_id=CHANNEL_ID,
-                    from_chat_id=original_chat_id,
-                    message_id=original_message_id,
-                )
+                publication_started = True
+
+                try:
+
+                    await bot.forward_message(
+                        chat_id=CHANNEL_ID,
+                        from_chat_id=original_chat_id,
+                        message_id=original_message_id,
+                    )
+
+                except TelegramAPIError:
+
+                    # Attempt to remove the orphaned number.
+                    await bot.delete_message(
+                        chat_id=CHANNEL_ID,
+                        message_id=number_message.message_id
+                    )
+
+                    publication_started = False
+
+                    raise
 
 
-            await callback.message.answer(
-                f"✅ Published as #{number:03d}."
-            )
+            # Increase counter only after publication.
+            set_counter(number + 1)
 
 
-        except TelegramAPIError:
+        except Exception:
 
             logger.exception(
                 "Failed to publish moderation message"
             )
 
+            if not publication_started:
+
+                # Restore buttons so admin can retry.
+                try:
+
+                    await callback.message.edit_reply_markup(
+                        reply_markup=moderation_keyboard(
+                            message_type,
+                            original_chat_id,
+                            original_message_id
+                        )
+                    )
+
+                except TelegramAPIError:
+
+                    logger.exception(
+                        "Could not restore moderation buttons"
+                    )
+
             await callback.message.answer(
                 "❌ Publishing failed.\n\n"
-                "Check the Render logs."
+                "Check the channel and Render logs "
+                "before trying again."
             )
 
+            return
 
-    # =====================================================
-    # REJECT
-    # =====================================================
-
-    elif action == "reject":
-
-        try:
-
-            await callback.message.edit_reply_markup(
-                reply_markup=None
-            )
-
-            await callback.message.answer(
-                "❌ Rejected."
-            )
-
-            await callback.answer(
-                "Rejected!"
-            )
-
-        except TelegramAPIError:
-
-            logger.exception(
-                "Failed to reject moderation message"
-            )
+        await callback.message.answer(
+            f"✅ Published as #{number:03d}."
+        )
 
 
 # =========================================================
@@ -557,7 +686,8 @@ async def lifespan(app: FastAPI):
 
     await bot.set_webhook(
         url=webhook_url,
-        secret_token=WEBHOOK_SECRET
+        secret_token=WEBHOOK_SECRET,
+        allowed_updates=dp.resolve_used_update_types()
     )
 
     logger.info(
@@ -565,10 +695,15 @@ async def lifespan(app: FastAPI):
         webhook_url
     )
 
-    yield
+    try:
 
-    # Do NOT delete the webhook when Render shuts down.
-    await bot.session.close()
+        yield
+
+    finally:
+
+        # Never delete the webhook on Render shutdown.
+        await bot.session.close()
+        await ai_client.close()
 
 
 app = FastAPI(
@@ -596,23 +731,24 @@ async def root():
 @app.post(WEBHOOK_PATH)
 async def telegram_webhook(request: Request):
 
-    # Telegram sends this header when WEBHOOK_SECRET
-    # was configured through setWebhook().
     received_secret = request.headers.get(
-        "X-Telegram-Bot-Api-Secret-Token"
+        "X-Telegram-Bot-Api-Secret-Token",
+        ""
     )
 
-    if received_secret != WEBHOOK_SECRET:
+    if not hmac.compare_digest(
+        received_secret,
+        WEBHOOK_SECRET
+    ):
 
         logger.warning(
-            "Rejected request with invalid webhook secret"
+            "Rejected unauthorized webhook request"
         )
 
         raise HTTPException(
             status_code=403,
             detail="Forbidden"
         )
-
 
     try:
 
@@ -631,11 +767,10 @@ async def telegram_webhook(request: Request):
     except Exception:
 
         logger.exception(
-            "Error while processing Telegram update"
+            "Error processing Telegram update"
         )
 
         raise
-
 
     return {
         "ok": True
