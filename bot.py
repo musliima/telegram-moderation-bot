@@ -61,7 +61,8 @@ if not OPENAI_API_KEY:
 
 
 ADMIN_ID = 6755423430
-CHANNEL_ID = -10011735
+
+CHANNEL_ID = "@turinanonym"
 
 COUNTER_FILE = "counter.txt"
 
