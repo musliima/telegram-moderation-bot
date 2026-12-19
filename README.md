@@ -35,7 +35,7 @@ Approved submissions are automatically numbered and published to the channel.
 - **Automatic spoiler formatting**
 - **Manual approval and rejection**
 - **Automatic publication numbering**
-- **Custom counter** — adjustable using `/setcounter`
+- **Custom counter** - adjustable using `/setcounter`
 - **Anti-spam protection**
 - **Secure webhook authentication**
 
